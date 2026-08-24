@@ -1,0 +1,13 @@
+fastapi>=0.116,<1
+uvicorn[standard]>=0.35,<1
+aiortc==1.15.0
+av>=13,<18
+numpy>=2,<3
+httpx>=0.28,<1
+faster-whisper>=1.2,<2
+ctranslate2>=4.5,<5
+openai>=3,<4
+silero-vad>=6.2,<7
+kokoro>=0.9.4,<1
+sqlalchemy[asyncio]>=2.0.52,<3
+psycopg[binary]>=3.3,<4

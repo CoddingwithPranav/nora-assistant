@@ -1,0 +1,161 @@
+services:
+  frontend:
+    build: ./frontend
+    container_name: nora-frontend
+    environment:
+      NEXT_PUBLIC_API_BASE: http://localhost:8000
+    ports:
+      - "3001:3000"
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+      - /app/.next
+    depends_on:
+      - backend
+    networks:
+      - nora
+
+  # llama.cpp replaces LM Studio: same OpenAI-compatible API, but part of the
+  # stack and on the GPU. Command is a list, not a string -- the JSON in
+  # --chat-template-kwargs does not survive YAML folding plus shell splitting.
+  llm:
+    image: ghcr.io/ggml-org/llama.cpp:server-cuda
+    container_name: nora-llm
+    command:
+      - "-hf"
+      - "${LLM_GGUF:-unsloth/NVIDIA-Nemotron-3-Nano-4B-GGUF:Q4_K_M}"
+      # Fixes the model id the backend sends, decoupling it from the filename.
+      - "--alias"
+      - "nora"
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "8080"
+      - "--ctx-size"
+      - "${LLM_CTX_SIZE:-8192}"
+      - "--n-gpu-layers"
+      - "999"
+      - "--flash-attn"
+      - "on"
+      # One slot, so the stable system prompt and bounded history prefix are
+      # reused between turns instead of being re-evaluated.
+      - "--parallel"
+      - "1"
+      - "--cache-reuse"
+      - "256"
+      # --jinja uses the model's own chat template, which is what makes tool
+      # calling work later. --reasoning-format deepseek is load-bearing now:
+      # it pulls <think> out of the content stream into a separate
+      # reasoning_content field, so a trace can never be spoken aloud even if
+      # the suppression flags below are ignored by this build.
+      - "--jinja"
+      - "--reasoning-format"
+      - "deepseek"
+      # Stop the trace being generated at all -- verified working on this
+      # build (no <think> in content, no reasoning_content field). The two
+      # layers above and app/providers/reasoning.py stay as defence in depth,
+      # since this is model- and build-dependent.
+      - "--reasoning"
+      - "off"
+      - "--reasoning-budget"
+      - "0"
+      - "--temp"
+      - "0.6"
+      - "--top-p"
+      - "0.95"
+    # Bound to loopback: the host-networked backend reaches it there, and it
+    # is not exposed to the rest of the network.
+    ports:
+      - "127.0.0.1:8080:8080"
+    # This build caches -hf downloads under ~/.cache/huggingface, NOT
+    # ~/.cache/llama.cpp -- mounting the wrong one silently re-downloads the
+    # whole model every time the container is recreated.
+    volumes:
+      - llm_models:/root/.cache/huggingface
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    restart: unless-stopped
+    networks:
+      - nora
+
+  backend:
+    build: ./backend
+    container_name: nora-backend
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-nora}:${POSTGRES_PASSWORD:-nora}@localhost:5432/${POSTGRES_DB:-nora}
+      LLM_PROVIDER: ${LLM_PROVIDER:-openai-compatible}
+      STT_PROVIDER: ${STT_PROVIDER:-faster-whisper}
+      TTS_PROVIDER: ${TTS_PROVIDER:-kokoro}
+      LLM_BASE_URL: ${LLM_BASE_URL:-http://127.0.0.1:8080/v1}
+      LLM_API_KEY: ${LLM_API_KEY:-local}
+      LLM_MODEL: ${LLM_MODEL:-nora}
+      LLM_HISTORY_MESSAGES: ${LLM_HISTORY_MESSAGES:-12}
+      WHISPER_MODEL: ${WHISPER_MODEL:-distil-large-v3}
+      WHISPER_DEVICE: ${WHISPER_DEVICE:-cuda}
+      WHISPER_COMPUTE: ${WHISPER_COMPUTE:-int8_float16}
+      WHISPER_LANGUAGE: ${WHISPER_LANGUAGE:-en}
+      WHISPER_BEAM_SIZE: ${WHISPER_BEAM_SIZE:-5}
+      WHISPER_HOTWORDS: ${WHISPER_HOTWORDS:-Nora}
+      KOKORO_VOICE: ${KOKORO_VOICE:-af_heart}
+      KOKORO_SPEED: ${KOKORO_SPEED:-1.05}
+      VAD_THRESHOLD: ${VAD_THRESHOLD:-0.50}
+      VAD_SILENCE_SECONDS: ${VAD_SILENCE_SECONDS:-0.55}
+      VAD_PRE_BUFFER_SECONDS: ${VAD_PRE_BUFFER_SECONDS:-0.30}
+      FRONTEND_ORIGIN: http://localhost:3001
+      HF_HOME: /root/.cache/huggingface
+    # Host networking is kept for the WebRTC media path, NOT for the LLM: on a
+    # bridge network aiortc would advertise container-only ICE candidates.
+    # Because of it, DATABASE_URL and LLM_BASE_URL both go via loopback.
+    network_mode: host
+    volumes:
+      - ./backend/app:/app/app
+      - hf_cache:/root/.cache/huggingface
+    # Whisper runs on the GPU too. Docker does not lock the device, so this
+    # shares the 3050 with the llm service -- see the VRAM budget in README.
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      # Deliberately service_started, not service_healthy: the first boot
+      # downloads several GB and the backend must not be held behind it.
+      llm:
+        condition: service_started
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: nora-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-nora}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-nora}
+      POSTGRES_DB: ${POSTGRES_DB:-nora}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-nora} -d ${POSTGRES_DB:-nora}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - nora
+
+networks:
+  nora:
+    driver: bridge
+
+volumes:
+  pg_data:
+  hf_cache:
+  llm_models:
